@@ -71,6 +71,40 @@ enum MobileSpeakingPolicy {
         value.range(of: "^[a-f0-9]{48}$", options: .regularExpression) != nil
     }
 
+    // Matches the mobile phrase endpoint. The room offers a subset of these locales.
+    private static let phraseLanguages: Set<String> = [
+        "it-IT", "es-AR", "et-EE", "ka-GE", "ru-RU", "uk-UA", "ja-JP",
+        "de-DE", "tg-TJ", "ko-KR", "fr-FR", "nb-NO", "tr-TR"
+    ]
+
+    // A reconnect can restore captions and a single café tip. Keep lesson tools,
+    // checkpoint data, provider settings and arbitrary fields out of this bridge.
+    private static func validIntroResume(_ value: Any) -> Bool {
+        guard let resume = value as? [String: Any],
+              Set(resume.keys).isSubset(of: ["remainingSeconds", "history", "introTip", "lessonTip", "hintUsed"]),
+              let seconds = resume["remainingSeconds"] as? Int, (1...180).contains(seconds),
+              let history = resume["history"] as? [[String: Any]], history.count <= 16,
+              resume["lessonTip"] == nil || resume["lessonTip"] is NSNull,
+              resume["hintUsed"] == nil || resume["hintUsed"] is Bool else { return false }
+        var characters = 0
+        for turn in history {
+            guard Set(turn.keys) == ["role", "text", "final"],
+                  let role = turn["role"] as? String, ["learner", "tutor"].contains(role),
+                  turn["final"] as? Bool == true,
+                  let text = turn["text"] as? String, text.utf16.count <= 800 else { return false }
+            characters += text.utf16.count
+        }
+        guard characters <= 6_000 else { return false }
+        guard let rawTip = resume["introTip"], !(rawTip is NSNull) else { return true }
+        guard let tip = rawTip as? [String: String],
+              Set(tip.keys) == ["heard", "suggestion", "meaning", "reason", "kind"],
+              let kind = tip["kind"], ["correction", "alternative"].contains(kind) else { return false }
+        for (key, limit) in [("heard", 500), ("suggestion", 240), ("meaning", 400), ("reason", 400)] {
+            guard let text = tip[key], !text.isEmpty, text.utf16.count <= limit else { return false }
+        }
+        return true
+    }
+
     static func request(_ value: Any) -> (operation: MobileSpeakingOperation, body: Data)? {
         guard let envelope = value as? [String: Any], Set(envelope.keys) == ["operation", "body"],
               let name = envelope["operation"] as? String, let operation = MobileSpeakingOperation(rawValue: name),
@@ -78,16 +112,17 @@ enum MobileSpeakingPolicy {
               let data = try? JSONSerialization.data(withJSONObject: body) else { return nil }
         switch operation {
         case .session:
-            guard data.count <= 128_000, Set(body.keys).isSubset(of: ["sdp", "intro", "replaceCurrent"]),
+            guard data.count <= 128_000, Set(body.keys).isSubset(of: ["sdp", "intro", "replaceCurrent", "resume"]),
                   let sdp = body["sdp"] as? String, sdp.utf8.count <= 24_000,
                   sdp.hasPrefix("v=0"), sdp.contains("m=audio"), body["intro"] is [String: Any] else { return nil }
+            if let resume = body["resume"], !(resume is NSNull), !validIntroResume(resume) { return nil }
         case .hangup:
             guard data.count <= 1_024, Set(body.keys).isSubset(of: ["session", "failedToConnect", "diagnostics"]),
                   let handle = body["session"] as? String, validHandle(handle) else { return nil }
         case .savePhrase:
             guard data.count <= 20_000, Set(body.keys) == ["language", "term", "meaning", "note", "context"],
                   let language = body["language"] as? String,
-                  ["it-IT", "es-AR", "et-EE", "ka-GE", "ru-RU", "uk-UA", "ja-JP", "de-DE"].contains(language) else { return nil }
+                  phraseLanguages.contains(language) else { return nil }
             for (key, limit) in [("term", 240), ("meaning", 400), ("note", 400), ("context", 2_400)] {
                 guard let text = body[key] as? String, text.utf16.count <= limit,
                       (key != "term" && key != "meaning") || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
